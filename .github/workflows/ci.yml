@@ -1,10 +1,14 @@
 name: CI
 
+# main push·PR에서 돌고, release.yml이 태그 커밋의 릴리스 관문으로 다시 부른다 (workflow_call).
+# 부른 쪽의 맥락(GITHUB_REF_TYPE=tag, GITHUB_REF_NAME=태그)을 그대로 받으므로 버전 시험
+# (version_test.go)이 태그 릴리스에서만 태그까지 대조한다. 검사 목록은 이 파일 한 곳에 둔다.
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_call:
 
 permissions:
   contents: read
@@ -25,6 +29,10 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      # Windows 전용 파일(빌드 태그 windows)도 vet을 받게 한다. lint는 linux 대상 그대로다.
+      - name: Vet (windows target)
+        run: GOOS=windows go vet ./...
+
       - name: Test
         run: go test ./...
 
@@ -35,3 +43,19 @@ jobs:
 
       - name: Format
         run: golangci-lint fmt --diff
+
+  # 지원 환경이 Windows라 Windows에서도 빌드하고 시험한다 (Windows 전용 분기, CRLF 체크아웃).
+  check-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.24"
+
+      - name: Build
+        run: go build ./...
+
+      - name: Test
+        run: go test ./...
