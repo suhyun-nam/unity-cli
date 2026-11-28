@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -43,19 +44,26 @@ func statusInstances(project string) ([]client.Instance, error) {
 	var err error
 	client.RetryWhileMissing(func() bool {
 		result, err = statusInstancesOnce(project)
-		return err == nil && len(result) == 0 || isStatusNotFound(err)
+		var nf *statusProjectNotFoundError
+		return err == nil && len(result) == 0 || errors.As(err, &nf)
 	})
 	return result, err
 }
 
-// isStatusNotFound는 statusInstancesOnce의 "그 프로젝트가 없음" 오류인지 본다.
-func isStatusNotFound(err error) bool {
-	return err != nil && strings.HasPrefix(err.Error(), "no Unity instance found for project")
+// statusProjectNotFoundError는 status에서 그 프로젝트의 인스턴스가 없다는 오류다.
+// 문구가 아니라 타입으로 다시 볼지 판정한다.
+type statusProjectNotFoundError struct{ project string }
+
+func (e *statusProjectNotFoundError) Error() string {
+	return fmt.Sprintf("no Unity instance found for project: %s", e.project)
 }
+
+// statusScan은 status가 인스턴스 파일을 훑는 함수다. 시험에서 바꿔 교체 순간을 흉내 낸다.
+var statusScan = client.ScanInstances
 
 // statusInstancesOnce는 인스턴스 파일을 한 번 훑는다.
 func statusInstancesOnce(project string) ([]client.Instance, error) {
-	instances, err := client.ScanInstances()
+	instances, err := statusScan()
 	if err != nil {
 		return nil, fmt.Errorf("no Unity instances found")
 	}
@@ -75,7 +83,7 @@ func statusInstancesOnce(project string) ([]client.Instance, error) {
 		result = append(result, inst)
 	}
 	if project != "" && len(result) == 0 {
-		return nil, fmt.Errorf("no Unity instance found for project: %s", project)
+		return nil, &statusProjectNotFoundError{project: project}
 	}
 	return result, nil
 }

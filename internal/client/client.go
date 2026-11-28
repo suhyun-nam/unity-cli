@@ -250,8 +250,9 @@ func DiscoverInstance(project string) (*Instance, error) {
 			lastErr = err
 			return false
 		}
+		// 최근 시도의 이유가 앞에 오도록 붙인다 (mergeNotes는 파일마다 먼저 나온 이유를 쓴다).
 		if prev, ok := lastErr.(*notFoundError); ok {
-			earlier = append(earlier, prev.notes...)
+			earlier = append(append([]instanceNote(nil), prev.notes...), earlier...)
 		}
 		lastErr = nf
 		return true

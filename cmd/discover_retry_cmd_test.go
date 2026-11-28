@@ -14,21 +14,16 @@ import (
 // I-5 리뷰 반영: 인스턴스 탐색이 교체 순간을 넘기려고 잠깐 기다리게 되면서 cmd 쪽에서 닿는 곳.
 
 func TestStatusInstances_RetriesWhenFileBrieflyMissing(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-	dir := filepath.Join(home, ".unity-cli", "instances")
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		t.Fatal(err)
+	orig := statusScan
+	t.Cleanup(func() { statusScan = orig })
+	calls := 0
+	statusScan = func() ([]client.Instance, error) {
+		calls++
+		if calls == 1 {
+			return nil, nil // 교체 순간: 목록에서 빠져 아무것도 못 읽음
+		}
+		return []client.Instance{{State: "ready", ProjectPath: "/projects/a", Port: 8090, PID: 1, Timestamp: 1000}}, nil
 	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		time.Sleep(5 * time.Millisecond)
-		data, _ := json.Marshal(client.Instance{State: "ready", ProjectPath: "/projects/a", Port: 8090, PID: os.Getpid(), Timestamp: time.Now().UnixMilli()})
-		_ = os.WriteFile(filepath.Join(dir, "a.json"), data, 0644)
-	}()
-	t.Cleanup(func() { <-done })
 
 	instances, err := statusInstances("/projects/a")
 	if err != nil {
