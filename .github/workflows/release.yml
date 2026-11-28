@@ -8,8 +8,14 @@ on:
 permissions:
   contents: write
 
+# 릴리스 관문 (ADR-0002): 태그 커밋에서 ci.yml 검사 전체(버전 시험 포함)를 다시 돌리고,
+# 통과해야 빌드·공개한다. 하나라도 실패하면 build·release는 건너뛰고 Release를 만들지 않는다 (태그는 남는다).
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
   build:
+    needs: checks
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -47,7 +53,7 @@ jobs:
           path: unity-cli-*
 
   release:
-    needs: build
+    needs: [checks, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -56,6 +62,10 @@ jobs:
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
+        # 정상 공개라야 unity-cli update가 읽는 releases/latest에 잡힌다. make_latest는 지정하지 않는다:
+        # API 기본값은 새 Release만 latest로 하고, 옛 태그를 다시 돌려 기존 Release를 갱신할 때는 latest를 바꾸지 않는다.
         with:
+          draft: false
+          prerelease: false
           generate_release_notes: true
           files: unity-cli-*
