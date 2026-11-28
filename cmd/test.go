@@ -144,14 +144,8 @@ func pollTestResults(resultsPath string, resolve instanceResolver) (*client.Comm
 	for time.Now().Before(deadline) {
 		time.Sleep(statusPollInterval)
 
-		data, err := os.ReadFile(resultsPath)
-		if err == nil {
-			_ = os.Remove(resultsPath)
-			var resp client.CommandResponse
-			if err := json.Unmarshal(data, &resp); err != nil {
-				return nil, fmt.Errorf("failed to parse test results: %w", err)
-			}
-			return &resp, nil
+		if resp, ok, err := readTestResults(resultsPath); ok {
+			return resp, err
 		}
 
 		if resolve != nil {
@@ -162,6 +156,10 @@ func pollTestResults(resultsPath string, resolve instanceResolver) (*client.Comm
 						goneSince = time.Now()
 					}
 					if testResultsGoneGrace == 0 || time.Since(goneSince) >= testResultsGoneGrace {
+						// 탐색이 도는 사이 결과가 막 쓰였을 수 있다. 멈췄다고 하기 전에 한 번 더 본다.
+						if resp, ok, err := readTestResults(resultsPath); ok {
+							return resp, err
+						}
 						return nil, fmt.Errorf("unity editor has stopped")
 					}
 					continue
@@ -173,4 +171,18 @@ func pollTestResults(resultsPath string, resolve instanceResolver) (*client.Comm
 	}
 
 	return nil, fmt.Errorf("timed out waiting for test results (%s)", testResultsPollTimeout)
+}
+
+// readTestResults는 결과 파일이 있으면 읽고 지운 뒤 파싱한다. 파일이 없으면 ok가 false다.
+func readTestResults(resultsPath string) (*client.CommandResponse, bool, error) {
+	data, err := os.ReadFile(resultsPath)
+	if err != nil {
+		return nil, false, nil
+	}
+	_ = os.Remove(resultsPath)
+	var resp client.CommandResponse
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return nil, true, fmt.Errorf("failed to parse test results: %w", err)
+	}
+	return &resp, true, nil
 }

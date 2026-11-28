@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 )
@@ -78,33 +80,96 @@ func instancesDir() string {
 	return filepath.Join(home, ".unity-cli", "instances")
 }
 
-// ScanInstances는 ~/.unity-cli/instances/*.json을 읽는다.
-// PID가 없거나 프로세스가 죽은 파일은 지운다. 깨진 JSON은 건너뛴다.
-func ScanInstances() ([]Instance, error) {
+// instanceNote는 인스턴스 파일 하나를 고르지 않은(또는 고를 수 있는) 이유다.
+// 인스턴스를 못 찾았을 때 메시지에 파일마다 한 줄로 쓴다.
+type instanceNote struct {
+	file   string
+	reason string
+}
+
+// scanInstances는 ~/.unity-cli/instances/*.json을 읽는다.
+// PID가 없거나 프로세스가 죽은 파일은 지운다. 읽지 못한 파일은 건너뛰고 이유를 남긴다.
+//
+// 커넥터는 .tmp에 쓴 뒤 File.Replace로 바꾼다. Windows에서는 그 순간 파일을 열지 못하거나
+// (다른 프로세스가 사용 중) 반쯤 쓰인 내용을 읽을 수 있다. 그래서 먼저 모두 한 번 읽고,
+// 실패한 파일만 묶어서 짧게 기다렸다 다시 읽는다. 기다림은 파일 수와 상관없이 스캔 한 번에
+// 최대 (instanceReadAttempts-1) × instanceReadRetryDelay다.
+func scanInstances() ([]Instance, []string, []instanceNote, error) {
 	dir := instancesDir()
-	entries, err := os.ReadDir(dir)
+	entries, err := readDir(dir)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 
-	var instances []Instance
+	var names []string
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
-		fp := filepath.Join(dir, e.Name())
-		inst, err := readInstanceFile(fp)
-		if err != nil {
+		names = append(names, e.Name())
+	}
+
+	read := make(map[string]Instance, len(names))
+	lastErr := make(map[string]error)
+	pending := names
+	for attempt := 0; attempt < instanceReadAttempts && len(pending) > 0; attempt++ {
+		if attempt > 0 {
+			sleep(instanceReadRetryDelay)
+		}
+		var failed []string
+		for _, name := range pending {
+			inst, err := readInstanceOnce(filepath.Join(dir, name))
+			if err != nil {
+				lastErr[name] = err
+				failed = append(failed, name)
+				continue
+			}
+			read[name] = inst
+		}
+		pending = failed
+	}
+
+	var instances []Instance
+	var files []string
+	var notes []instanceNote
+	for _, name := range names {
+		inst, ok := read[name]
+		if !ok {
+			notes = append(notes, instanceNote{name, "unreadable: " + shortError(lastErr[name])})
 			continue
 		}
 		// PID 0이거나 프로세스가 없으면 오래된 heartbeat로 보고 삭제한다.
 		if inst.PID <= 0 || isProcessDead(inst.PID) {
-			_ = os.Remove(fp)
+			reason := fmt.Sprintf("removed: process %d is not running (%s)", inst.PID, inst.ProjectPath)
+			if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				reason = fmt.Sprintf("stale: process %d is not running (%s), could not remove: %s", inst.PID, inst.ProjectPath, shortError(err))
+			}
+			notes = append(notes, instanceNote{name, reason})
 			continue
 		}
 		instances = append(instances, inst)
+		files = append(files, name)
 	}
-	return instances, nil
+	return instances, files, notes, nil
+}
+
+// shortError는 이유 줄에 쓰려고 파일 경로를 뺀 오류 문구를 돌려준다 (줄 앞에 파일 이름이 이미 있다).
+func shortError(err error) string {
+	if err == nil {
+		return "unknown error"
+	}
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		return pe.Err.Error()
+	}
+	return err.Error()
+}
+
+// ScanInstances는 ~/.unity-cli/instances/*.json을 읽는다.
+// PID가 없거나 프로세스가 죽은 파일은 지운다. 읽지 못한 파일은 건너뛴다.
+func ScanInstances() ([]Instance, error) {
+	instances, _, _, err := scanInstances()
+	return instances, err
 }
 
 // isActiveInstance는 정상 종료(stopped)가 아니고 heartbeat가 한 번이라도 쓰인 인스턴스인지 본다.
@@ -112,33 +177,133 @@ func isActiveInstance(inst Instance) bool {
 	return inst.State != "stopped" && inst.Timestamp > 0
 }
 
-// ActiveInstances는 살아 있고 stopped가 아닌 Unity 목록만 돌려준다.
-func ActiveInstances() ([]Instance, error) {
-	instances, err := ScanInstances()
+// activeInstances는 살아 있는 인스턴스와, 고르지 않은 파일의 이유를 함께 돌려준다.
+func activeInstances() ([]Instance, []string, []instanceNote, error) {
+	instances, files, notes, err := scanInstances()
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	var alive []Instance
-	for _, inst := range instances {
+	var aliveFiles []string
+	for i, inst := range instances {
 		if isActiveInstance(inst) {
 			alive = append(alive, inst)
+			aliveFiles = append(aliveFiles, files[i])
+			continue
 		}
+		reason := "no heartbeat yet"
+		if inst.State == "stopped" {
+			reason = "stopped"
+		}
+		notes = append(notes, instanceNote{files[i], fmt.Sprintf("%s (%s)", reason, inst.ProjectPath)})
 	}
-	return alive, nil
+	return alive, aliveFiles, notes, nil
+}
+
+// ActiveInstances는 살아 있고 stopped가 아닌 Unity 목록만 돌려준다.
+func ActiveInstances() ([]Instance, error) {
+	alive, _, _, err := activeInstances()
+	return alive, err
+}
+
+// notFoundError는 "인스턴스 없음" 계열 오류다. 파일 교체 순간이면 곧 다시 보이므로
+// DiscoverInstance가 짧게 다시 본다. 메시지 첫 줄은 그대로 두고 파일마다 이유를 덧붙인다.
+type notFoundError struct {
+	head  string
+	notes []instanceNote
+}
+
+func (e *notFoundError) Error() string {
+	if len(e.notes) == 0 {
+		return e.head
+	}
+	notes := append([]instanceNote(nil), e.notes...)
+	sort.Slice(notes, func(i, j int) bool { return notes[i].file < notes[j].file })
+	lines := []string{e.head, "Instance files:"}
+	for _, n := range notes {
+		lines = append(lines, fmt.Sprintf("  %s: %s", n.file, n.reason))
+	}
+	return strings.Join(lines, "\n")
 }
 
 // DiscoverInstance는 실행 중인 Unity 하나를 고른다.
 // project가 있으면 경로 일치(정확 일치 우선, 그다음 부분 문자열)로 고른다.
 // 없으면 현재 작업 디렉터리와 맞는 프로젝트를 찾고, 인스턴스가 하나뿐이면 그걸 쓴다.
 // 여러 개인데 어디인지 모르면 --project를 요구한다.
+//
+// 커넥터가 heartbeat 파일을 바꾸는 순간(Windows File.Replace)에는 파일이 목록에서 잠깐
+// 사라질 수 있다. 그래서 "없음"이면 RetryWhileMissing으로 짧게 몇 번 더 본다. 다른 오류
+// (여럿이라 모호함)는 다시 보지 않는다. 마지막 시도의 오류를 돌려주되, 앞 시도에서만 나온
+// 이유(첫 시도에서 지운 종료된 프로세스의 파일)도 그 오류에 합친다.
 func DiscoverInstance(project string) (*Instance, error) {
-	alive, err := ActiveInstances()
+	var found *Instance
+	var lastErr error
+	var earlier []instanceNote
+	RetryWhileMissing(func() bool {
+		inst, err := discoverInstanceOnce(project)
+		if err == nil {
+			found, lastErr = inst, nil
+			return false
+		}
+		var nf *notFoundError
+		if !errors.As(err, &nf) {
+			lastErr = err
+			return false
+		}
+		// 최근 시도의 이유가 앞에 오도록 붙인다 (mergeNotes는 파일마다 먼저 나온 이유를 쓴다).
+		if prev, ok := lastErr.(*notFoundError); ok {
+			earlier = append(append([]instanceNote(nil), prev.notes...), earlier...)
+		}
+		lastErr = nf
+		return true
+	})
+	if found != nil {
+		return found, nil
+	}
+	if nf, ok := lastErr.(*notFoundError); ok {
+		nf.notes = mergeNotes(nf.notes, earlier)
+	}
+	return nil, lastErr
+}
+
+// RetryWhileMissing은 인스턴스 파일 교체 순간을 넘기려고, fn이 "아직 없음"(true)을 돌려주는 동안
+// 짧게 기다렸다 다시 부른다. 첫 호출을 포함해 최대 discoverAttempts번이다.
+func RetryWhileMissing(fn func() (missing bool)) {
+	for attempt := 0; attempt < discoverAttempts; attempt++ {
+		if attempt > 0 {
+			sleep(discoverRetryDelay)
+		}
+		if !fn() {
+			return
+		}
+	}
+}
+
+// mergeNotes는 마지막 시도의 이유에, 앞 시도에서만 나온 파일의 이유를 더한다 (파일 이름 기준).
+func mergeNotes(last, earlier []instanceNote) []instanceNote {
+	seen := make(map[string]bool, len(last))
+	for _, n := range last {
+		seen[n.file] = true
+	}
+	merged := append([]instanceNote(nil), last...)
+	for _, n := range earlier {
+		if !seen[n.file] {
+			seen[n.file] = true
+			merged = append(merged, n)
+		}
+	}
+	return merged
+}
+
+// discoverInstanceOnce는 인스턴스 파일을 한 번 훑어 Unity 하나를 고른다.
+func discoverInstanceOnce(project string) (*Instance, error) {
+	alive, aliveFiles, notes, err := activeInstances()
 	if err != nil {
 		return nil, fmt.Errorf("no Unity instances found.\nIs Unity running with the Connector package?\nExpected: %s", instancesDir())
 	}
 
 	if len(alive) == 0 {
-		return nil, fmt.Errorf("no Unity instances running")
+		return nil, &notFoundError{head: "no Unity instances running", notes: notes}
 	}
 
 	if project != "" {
@@ -172,7 +337,10 @@ func DiscoverInstance(project string) (*Instance, error) {
 			}
 			return nil, fmt.Errorf("multiple Unity instances match project: %s\n%s", project, strings.Join(projects, "\n"))
 		}
-		return nil, fmt.Errorf("no Unity instance found for project: %s", project)
+		for i, inst := range alive {
+			notes = append(notes, instanceNote{aliveFiles[i], fmt.Sprintf("different project %s (%s)", inst.ProjectPath, inst.State)})
+		}
+		return nil, &notFoundError{head: fmt.Sprintf("no Unity instance found for project: %s", project), notes: notes}
 	}
 
 	// --project가 없으면 cwd가 그 Unity 프로젝트 안인지 먼저 본다.
@@ -212,26 +380,35 @@ func normalizeProjectPath(path string) string {
 	return normalized
 }
 
-// readInstanceFile은 heartbeat JSON을 읽는다.
-// 커넥터가 파일을 교체하는 순간에 깨진 JSON을 읽을 수 있어, 한 번 짧게 재시도한다.
-func readInstanceFile(path string) (Instance, error) {
-	var inst Instance
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return inst, err
-	}
-	if err := json.Unmarshal(data, &inst); err == nil {
-		return inst, nil
-	}
+// readFile·readDir은 인스턴스 파일과 디렉터리 읽기다. 시험에서 바꿔 교체 순간의 열기 실패와
+// 목록에서 잠깐 빠지는 것을 시간에 기대지 않고 흉내 낸다.
+var (
+	readFile = os.ReadFile
+	// sleep은 다시 읽기·다시 보기 사이의 기다림이다. 시험에서 바꿔 기다린 횟수를 센다.
+	sleep   = time.Sleep
+	readDir = os.ReadDir
+)
 
-	// 원자적 replace 중일 수 있으니 짧게 기다렸다가 다시 읽는다.
-	time.Sleep(25 * time.Millisecond)
-	data, err = os.ReadFile(path)
+const (
+	// instanceReadAttempts는 인스턴스 파일 하나를 읽는 최대 횟수다 (스캔 한 번 안에서).
+	instanceReadAttempts = 4
+	// instanceReadRetryDelay는 인스턴스 파일을 다시 읽기 전에 기다리는 시간이다.
+	instanceReadRetryDelay = 25 * time.Millisecond
+	// discoverAttempts는 인스턴스를 못 찾았을 때 목록을 다시 훑는 최대 횟수다 (첫 번 포함).
+	discoverAttempts = 3
+	// discoverRetryDelay는 인스턴스를 못 찾았을 때 다시 볼 때까지 기다리는 시간이다.
+	discoverRetryDelay = 50 * time.Millisecond
+)
+
+// readInstanceOnce는 heartbeat JSON을 한 번 읽는다. 다시 읽기는 scanInstances가 묶어서 한다.
+func readInstanceOnce(path string) (Instance, error) {
+	data, err := readFile(path)
 	if err != nil {
-		return inst, err
+		return Instance{}, err
 	}
+	var inst Instance
 	if err := json.Unmarshal(data, &inst); err != nil {
-		return inst, err
+		return Instance{}, err
 	}
 	return inst, nil
 }

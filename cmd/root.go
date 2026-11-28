@@ -163,6 +163,13 @@ func sendWithRetry(resolve instanceResolver, command string, params interface{},
 			}
 			continue
 		}
+		// 탐색은 교체 순간을 넘기려고 잠깐 기다릴 수 있다. 그 사이 마감이 지났으면 보내지 않는다.
+		if !time.Now().Before(deadline) {
+			if lastErr == nil {
+				lastErr = fmt.Errorf("deadline passed while looking for the Unity instance")
+			}
+			break
+		}
 		if err := checkConnectorVersion(inst, Version, flagIgnoreVersionMismatch); err != nil {
 			return nil, err
 		}
