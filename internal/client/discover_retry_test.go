@@ -1,7 +1,6 @@
 package client
 
 import (
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -73,19 +72,63 @@ func TestScanInstances_SkipsPersistentReadError(t *testing.T) {
 	}
 }
 
+// stubReadDirMissing은 처음 misses번의 디렉터리 읽기에서 name을 목록에서 뺀다 (교체 순간 흉내).
+func stubReadDirMissing(t *testing.T, name string, misses int) {
+	t.Helper()
+	orig := readDir
+	calls := 0
+	readDir = func(dir string) ([]os.DirEntry, error) {
+		entries, err := orig(dir)
+		calls++
+		if err != nil || calls > misses {
+			return entries, err
+		}
+		var kept []os.DirEntry
+		for _, e := range entries {
+			if e.Name() != name {
+				kept = append(kept, e)
+			}
+		}
+		return kept, nil
+	}
+	t.Cleanup(func() { readDir = orig })
+}
+
+// stubSleep은 기다림을 건너뛰고 횟수만 센다.
+func stubSleep(t *testing.T) *int {
+	t.Helper()
+	orig := sleep
+	count := 0
+	sleep = func(time.Duration) { count++ }
+	t.Cleanup(func() { sleep = orig })
+	return &count
+}
+
+func TestScanInstances_ReadRetriesShareOneWaitBudget(t *testing.T) {
+	stubIsProcessDead(t, map[int]bool{})
+	writeInstanceFiles(t, map[string]Instance{
+		"a.json": {State: "ready", ProjectPath: "/projects/a", Port: 8090, PID: 100, Timestamp: 1000},
+		"b.json": {State: "ready", ProjectPath: "/projects/b", Port: 8091, PID: 101, Timestamp: 1000},
+		"c.json": {State: "ready", ProjectPath: "/projects/c", Port: 8092, PID: 102, Timestamp: 1000},
+	})
+	stubReadFile(t, 1000, errSharingViolation)
+	sleeps := stubSleep(t)
+
+	if _, err := ScanInstances(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if *sleeps != instanceReadAttempts-1 {
+		t.Fatalf("three unreadable files waited %d times, want %d (one shared wait per retry round)", *sleeps, instanceReadAttempts-1)
+	}
+}
+
 func TestDiscoverInstance_WaitsForFileBrieflyMissing(t *testing.T) {
 	stubIsProcessDead(t, map[int]bool{})
-	home := writeInstanceFiles(t, map[string]Instance{})
-	path := filepath.Join(home, ".unity-cli", "instances", "a.json")
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		time.Sleep(discoverRetryDelay / 2)
-		data, _ := json.Marshal(Instance{State: "ready", ProjectPath: "/projects/a", Port: 8090, PID: 100, Timestamp: 1000})
-		_ = os.WriteFile(path, data, 0644)
-	}()
-	t.Cleanup(func() { <-done })
+	writeInstanceFiles(t, map[string]Instance{
+		"a.json": {State: "ready", ProjectPath: "/projects/a", Port: 8090, PID: 100, Timestamp: 1000},
+	})
+	stubReadDirMissing(t, "a.json", 1)
+	stubSleep(t)
 
 	inst, err := DiscoverInstance("/projects/a")
 	if err != nil {
@@ -97,11 +140,13 @@ func TestDiscoverInstance_WaitsForFileBrieflyMissing(t *testing.T) {
 }
 
 func TestDiscoverInstance_NotFoundExplainsEachFile(t *testing.T) {
-	stubIsProcessDead(t, map[int]bool{})
+	stubIsProcessDead(t, map[int]bool{103: true})
+	stubSleep(t)
 	home := writeInstanceFiles(t, map[string]Instance{
 		"stopped.json": {State: "stopped", ProjectPath: "/projects/target", Port: 8090, PID: 100, Timestamp: 1000},
 		"fresh.json":   {State: "ready", ProjectPath: "/projects/target", Port: 8091, PID: 101, Timestamp: 0},
 		"other.json":   {State: "ready", ProjectPath: "/projects/other", Port: 8092, PID: 102, Timestamp: 1000},
+		"dead.json":    {State: "ready", ProjectPath: "/projects/target", Port: 8093, PID: 103, Timestamp: 1000},
 	})
 	dir := filepath.Join(home, ".unity-cli", "instances")
 	if err := os.WriteFile(filepath.Join(dir, "broken.json"), []byte("{"), 0644); err != nil {
@@ -122,17 +167,25 @@ func TestDiscoverInstance_NotFoundExplainsEachFile(t *testing.T) {
 		"fresh.json", "no heartbeat yet",
 		"other.json", "/projects/other",
 		"broken.json", "unreadable",
+		// 첫 시도에서 지운 파일의 이유도 마지막 오류에 남는다.
+		"dead.json", "process 103 is not running",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("message does not mention %q:\n%s", want, msg)
 		}
 	}
+	// 이유 줄은 파일 경로를 되풀이하지 않는다 (줄 앞에 파일 이름이 있다).
+	if strings.Contains(msg, filepath.Join(home, ".unity-cli")) {
+		t.Errorf("message repeats the instances directory path:\n%s", msg)
+	}
 }
 
 func TestDiscoverInstance_NoInstancesExplainsEachFile(t *testing.T) {
-	stubIsProcessDead(t, map[int]bool{})
+	stubIsProcessDead(t, map[int]bool{101: true})
+	stubSleep(t)
 	writeInstanceFiles(t, map[string]Instance{
 		"stopped.json": {State: "stopped", ProjectPath: "/projects/target", Port: 8090, PID: 100, Timestamp: 1000},
+		"dead.json":    {State: "ready", ProjectPath: "/projects/target", Port: 8091, PID: 101, Timestamp: 1000},
 	})
 
 	_, err := DiscoverInstance("")
@@ -145,5 +198,25 @@ func TestDiscoverInstance_NoInstancesExplainsEachFile(t *testing.T) {
 	}
 	if !strings.Contains(msg, "stopped.json") || !strings.Contains(msg, "stopped") {
 		t.Errorf("message does not explain the stopped file:\n%s", msg)
+	}
+	if !strings.Contains(msg, "dead.json") || !strings.Contains(msg, "not running") {
+		t.Errorf("message does not explain the removed file of a dead process:\n%s", msg)
+	}
+}
+
+func TestScanInstances_ReportsUnreadableWithoutPath(t *testing.T) {
+	stubIsProcessDead(t, map[int]bool{})
+	stubSleep(t)
+	home := writeInstanceFiles(t, map[string]Instance{
+		"a.json": {State: "ready", ProjectPath: "/projects/a", Port: 8090, PID: 100, Timestamp: 1000},
+	})
+	stubReadFile(t, 1000, &os.PathError{Op: "open", Path: filepath.Join(home, "x", "a.json"), Err: errSharingViolation})
+
+	_, _, notes, err := scanInstances()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(notes) != 1 || notes[0].reason != "unreadable: "+errSharingViolation.Error() {
+		t.Fatalf("notes: %+v", notes)
 	}
 }

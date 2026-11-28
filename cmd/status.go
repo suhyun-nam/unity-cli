@@ -36,7 +36,25 @@ func statusCmd(project string, ignoreVersionMismatch bool) error {
 }
 
 // statusInstances는 스캔한 인스턴스 중 timestamp가 있는 것만 남긴다. project가 있으면 그 경로만.
+// 커넥터가 heartbeat 파일을 바꾸는 순간 파일이 목록에서 잠깐 빠질 수 있어, 결과가 비면
+// 명령 탐색과 같은 규칙(client.RetryWhileMissing)으로 짧게 다시 본다.
 func statusInstances(project string) ([]client.Instance, error) {
+	var result []client.Instance
+	var err error
+	client.RetryWhileMissing(func() bool {
+		result, err = statusInstancesOnce(project)
+		return err == nil && len(result) == 0 || isStatusNotFound(err)
+	})
+	return result, err
+}
+
+// isStatusNotFound는 statusInstancesOnce의 "그 프로젝트가 없음" 오류인지 본다.
+func isStatusNotFound(err error) bool {
+	return err != nil && strings.HasPrefix(err.Error(), "no Unity instance found for project")
+}
+
+// statusInstancesOnce는 인스턴스 파일을 한 번 훑는다.
+func statusInstancesOnce(project string) ([]client.Instance, error) {
 	instances, err := client.ScanInstances()
 	if err != nil {
 		return nil, fmt.Errorf("no Unity instances found")
