@@ -20,9 +20,13 @@ import (
 // 사용처(`return CONNECTOR_VERSION;`)는 잡지 않는다. 줄 끝이 CRLF여도 된다.
 var connectorVersionDecl = regexp.MustCompile(`\bconst\s+string\s+CONNECTOR_VERSION\s*=\s*"([^"]*)"\s*;`)
 
-// forkVersion은 RULE-04의 버전 형식 X.Y.Z-fork.N이다. 설계가 더한 해석: 세 자리는 10진 정수,
-// N은 1 이상 (콘셉 "그 밖에는 1").
-var forkVersion = regexp.MustCompile(`^\d+\.\d+\.\d+-fork\.[1-9]\d*$`)
+// csharpComment는 C# 주석(`/* ... */`, `// ...` 줄 끝까지)이다. 주석 속 선언을 버전으로 읽지 않게
+// 정규식을 맞추기 전에 지운다. 문자열 안의 `//`도 지워지지만 선언 줄에는 없으므로 대조에 영향이 없다.
+var csharpComment = regexp.MustCompile(`(?s)/\*.*?\*/|//[^\r\n]*`)
+
+// forkVersion은 RULE-04의 버전 형식 X.Y.Z-fork.N이다. 설계가 더한 해석: 세 자리는 semver처럼
+// 0 또는 0으로 시작하지 않는 10진 정수, N은 1 이상 (콘셉 "그 밖에는 1").
+var forkVersion = regexp.MustCompile(`^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-fork\.[1-9]\d*$`)
 
 // legacyPackageVersion은 접미사 없이 낸 마지막 릴리스다 (RULE-04 예외). 패키지 버전에만 허용하고,
 // 태그로는 다시 쓰지 않는다.
@@ -51,7 +55,7 @@ func readConnectorVersions(root string) (pkg, heartbeat string, err error) {
 	if err != nil {
 		return "", "", fmt.Errorf("read heartbeat source: %w", err)
 	}
-	matches := connectorVersionDecl.FindAllSubmatch(src, -1)
+	matches := connectorVersionDecl.FindAllSubmatch(csharpComment.ReplaceAll(src, nil), -1)
 	switch {
 	case len(matches) == 0:
 		return "", "", fmt.Errorf("%s has no CONNECTOR_VERSION declaration", hbPath)
@@ -212,10 +216,34 @@ func TestReadConnectorVersions_FailsWhenPackageVersionEmpty(t *testing.T) {
 		"empty":   packageSource(""),
 		"missing": "{\n  \"name\": \"com.example.connector\"\n}\n",
 	} {
-		root := writeConnectorFixture(t, pkgJSON, hb)
-		if _, _, err := readConnectorVersions(root); err == nil {
-			t.Errorf("%s package version must be an error", name)
-		}
+		t.Run(name, func(t *testing.T) {
+			root := writeConnectorFixture(t, pkgJSON, hb)
+			if _, _, err := readConnectorVersions(root); err == nil {
+				t.Error("package version must be an error")
+			}
+		})
+	}
+}
+
+func TestReadConnectorVersions_IgnoresCommentedDeclaration(t *testing.T) {
+	root := writeConnectorFixture(t, packageSource("0.4.3-fork.1"), heartbeatSource(
+		`        // const string CONNECTOR_VERSION = "0.4.2";`,
+		`        /* const string CONNECTOR_VERSION = "0.4.1"; */`,
+		`        const string CONNECTOR_VERSION = "0.4.3-fork.1"; // 릴리스 버전`))
+	_, hb, err := readConnectorVersions(root)
+	if err != nil {
+		t.Fatalf("commented-out declarations must not count: %v", err)
+	}
+	if hb != "0.4.3-fork.1" {
+		t.Fatalf("heartbeat %q, want the live declaration", hb)
+	}
+}
+
+func TestReadConnectorVersions_FailsWhenOnlyDeclarationIsCommented(t *testing.T) {
+	root := writeConnectorFixture(t, packageSource("0.4.2"), heartbeatSource(
+		`        // const string CONNECTOR_VERSION = "0.4.2";`))
+	if _, _, err := readConnectorVersions(root); err == nil {
+		t.Fatal("a commented-out declaration is not a declaration")
 	}
 }
 
@@ -278,6 +306,22 @@ func TestCheckReleaseTag_RejectsEmptyTagName(t *testing.T) {
 func TestCheckReleaseTag_RejectsForkZero(t *testing.T) {
 	if err := checkReleaseTag("v0.4.3-fork.0", "0.4.3-fork.0"); err == nil {
 		t.Fatal("fork.0 must be rejected (N starts at 1)")
+	}
+}
+
+func TestCheckReleaseTag_RejectsLeadingZeros(t *testing.T) {
+	for _, v := range []string{"00.4.3-fork.1", "0.04.3-fork.1", "0.4.03-fork.1", "0.4.3-fork.01"} {
+		t.Run(v, func(t *testing.T) {
+			if err := checkReleaseTag("v"+v, v); err == nil {
+				t.Error("leading zeros must be rejected even when the values match (semver)")
+			}
+			if err := checkPackageVersion(v); err == nil {
+				t.Error("leading zeros must be rejected in the package version too")
+			}
+		})
+	}
+	if err := checkVersionFormat("0.10.0-fork.1"); err != nil {
+		t.Errorf("0 and multi-digit parts are fine: %v", err)
 	}
 }
 

@@ -9,7 +9,7 @@ import (
 	"github.com/suhyun-nam/unity-cli/internal/client"
 )
 
-// fork 버전은 `X.Y.Z-fork.N`이다 (콘셉 RULE-04). 버전 검사는 앞의 v만 빼고 문자열을 비교하므로
+// fork 버전은 `X.Y.Z-fork.N`이다 (콘셉 RULE-04). 버전 검사는 앞의 v·V와 공백만 빼고 문자열을 비교하므로
 // 접미사까지 같아야 통과하고, 접미사만 다르거나 한쪽에만 있으면 거부해야 한다 (REQ-010).
 
 func TestCheckConnectorVersion_AllowsMatchingForkSuffix(t *testing.T) {

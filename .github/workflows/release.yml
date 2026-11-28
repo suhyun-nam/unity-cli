@@ -63,7 +63,9 @@ jobs:
       - name: Create Release
         uses: softprops/action-gh-release@v2
         # 정상 공개라야 unity-cli update가 읽는 releases/latest에 잡힌다. make_latest는 지정하지 않는다:
-        # API 기본값은 새 Release만 latest로 하고, 옛 태그를 다시 돌려 기존 Release를 갱신할 때는 latest를 바꾸지 않는다.
+        # API 기본값은 처음 공개되는 Release를 latest로 하고, 이미 공개된 Release를 갱신할 때는 latest를 바꾸지 않는다.
+        # 업로드 실패로 draft로 남은 옛 태그를 나중에 다시 돌려 공개하면 그 옛 버전이 latest가 될 수 있으니
+        # 그런 태그는 다시 돌리지 않고 지운다 (운영 절차).
         with:
           draft: false
           prerelease: false
