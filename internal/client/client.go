@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 )
@@ -78,16 +79,25 @@ func instancesDir() string {
 	return filepath.Join(home, ".unity-cli", "instances")
 }
 
-// ScanInstances는 ~/.unity-cli/instances/*.json을 읽는다.
-// PID가 없거나 프로세스가 죽은 파일은 지운다. 깨진 JSON은 건너뛴다.
-func ScanInstances() ([]Instance, error) {
+// instanceNote는 인스턴스 파일 하나를 고르지 않은(또는 고를 수 있는) 이유다.
+// 인스턴스를 못 찾았을 때 메시지에 파일마다 한 줄로 쓴다.
+type instanceNote struct {
+	file   string
+	reason string
+}
+
+// scanInstances는 ~/.unity-cli/instances/*.json을 읽는다.
+// PID가 없거나 프로세스가 죽은 파일은 지운다. 읽지 못한 파일은 건너뛰고 이유를 남긴다.
+func scanInstances() ([]Instance, []string, []instanceNote, error) {
 	dir := instancesDir()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 
 	var instances []Instance
+	var files []string
+	var notes []instanceNote
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
@@ -95,16 +105,26 @@ func ScanInstances() ([]Instance, error) {
 		fp := filepath.Join(dir, e.Name())
 		inst, err := readInstanceFile(fp)
 		if err != nil {
+			notes = append(notes, instanceNote{e.Name(), "unreadable: " + err.Error()})
 			continue
 		}
 		// PID 0이거나 프로세스가 없으면 오래된 heartbeat로 보고 삭제한다.
 		if inst.PID <= 0 || isProcessDead(inst.PID) {
 			_ = os.Remove(fp)
+			notes = append(notes, instanceNote{e.Name(), fmt.Sprintf("removed: process %d is not running (%s)", inst.PID, inst.ProjectPath)})
 			continue
 		}
 		instances = append(instances, inst)
+		files = append(files, e.Name())
 	}
-	return instances, nil
+	return instances, files, notes, nil
+}
+
+// ScanInstances는 ~/.unity-cli/instances/*.json을 읽는다.
+// PID가 없거나 프로세스가 죽은 파일은 지운다. 읽지 못한 파일은 건너뛴다.
+func ScanInstances() ([]Instance, error) {
+	instances, _, _, err := scanInstances()
+	return instances, err
 }
 
 // isActiveInstance는 정상 종료(stopped)가 아니고 heartbeat가 한 번이라도 쓰인 인스턴스인지 본다.
@@ -112,33 +132,91 @@ func isActiveInstance(inst Instance) bool {
 	return inst.State != "stopped" && inst.Timestamp > 0
 }
 
-// ActiveInstances는 살아 있고 stopped가 아닌 Unity 목록만 돌려준다.
-func ActiveInstances() ([]Instance, error) {
-	instances, err := ScanInstances()
+// activeInstances는 살아 있는 인스턴스와, 고르지 않은 파일의 이유를 함께 돌려준다.
+func activeInstances() ([]Instance, []string, []instanceNote, error) {
+	instances, files, notes, err := scanInstances()
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	var alive []Instance
-	for _, inst := range instances {
+	var aliveFiles []string
+	for i, inst := range instances {
 		if isActiveInstance(inst) {
 			alive = append(alive, inst)
+			aliveFiles = append(aliveFiles, files[i])
+			continue
 		}
+		reason := "no heartbeat yet"
+		if inst.State == "stopped" {
+			reason = "stopped"
+		}
+		notes = append(notes, instanceNote{files[i], fmt.Sprintf("%s (%s)", reason, inst.ProjectPath)})
 	}
-	return alive, nil
+	return alive, aliveFiles, notes, nil
+}
+
+// ActiveInstances는 살아 있고 stopped가 아닌 Unity 목록만 돌려준다.
+func ActiveInstances() ([]Instance, error) {
+	alive, _, _, err := activeInstances()
+	return alive, err
+}
+
+// notFoundError는 "인스턴스 없음" 계열 오류다. 파일 교체 순간이면 곧 다시 보이므로
+// DiscoverInstance가 짧게 다시 본다. 메시지 첫 줄은 그대로 두고 파일마다 이유를 덧붙인다.
+type notFoundError struct {
+	head  string
+	notes []instanceNote
+}
+
+func (e *notFoundError) Error() string {
+	if len(e.notes) == 0 {
+		return e.head
+	}
+	notes := append([]instanceNote(nil), e.notes...)
+	sort.Slice(notes, func(i, j int) bool { return notes[i].file < notes[j].file })
+	lines := []string{e.head, "Instance files:"}
+	for _, n := range notes {
+		lines = append(lines, fmt.Sprintf("  %s: %s", n.file, n.reason))
+	}
+	return strings.Join(lines, "\n")
 }
 
 // DiscoverInstance는 실행 중인 Unity 하나를 고른다.
 // project가 있으면 경로 일치(정확 일치 우선, 그다음 부분 문자열)로 고른다.
 // 없으면 현재 작업 디렉터리와 맞는 프로젝트를 찾고, 인스턴스가 하나뿐이면 그걸 쓴다.
 // 여러 개인데 어디인지 모르면 --project를 요구한다.
+//
+// 커넥터가 heartbeat 파일을 바꾸는 순간(Windows File.Replace)에는 파일이 목록에서 잠깐
+// 사라질 수 있다. 그래서 "없음"이면 짧게 기다렸다가 몇 번 더 본다. 다른 오류(여럿이라 모호함)는
+// 다시 보지 않는다. 마지막 시도의 오류를 돌려준다.
 func DiscoverInstance(project string) (*Instance, error) {
-	alive, err := ActiveInstances()
+	var lastErr error
+	for attempt := 0; attempt < discoverAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(discoverRetryDelay)
+		}
+		inst, err := discoverInstanceOnce(project)
+		if err == nil {
+			return inst, nil
+		}
+		lastErr = err
+		var nf *notFoundError
+		if !errors.As(err, &nf) {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}
+
+// discoverInstanceOnce는 인스턴스 파일을 한 번 훑어 Unity 하나를 고른다.
+func discoverInstanceOnce(project string) (*Instance, error) {
+	alive, aliveFiles, notes, err := activeInstances()
 	if err != nil {
 		return nil, fmt.Errorf("no Unity instances found.\nIs Unity running with the Connector package?\nExpected: %s", instancesDir())
 	}
 
 	if len(alive) == 0 {
-		return nil, fmt.Errorf("no Unity instances running")
+		return nil, &notFoundError{head: "no Unity instances running", notes: notes}
 	}
 
 	if project != "" {
@@ -172,7 +250,10 @@ func DiscoverInstance(project string) (*Instance, error) {
 			}
 			return nil, fmt.Errorf("multiple Unity instances match project: %s\n%s", project, strings.Join(projects, "\n"))
 		}
-		return nil, fmt.Errorf("no Unity instance found for project: %s", project)
+		for i, inst := range alive {
+			notes = append(notes, instanceNote{aliveFiles[i], fmt.Sprintf("different project %s (%s)", inst.ProjectPath, inst.State)})
+		}
+		return nil, &notFoundError{head: fmt.Sprintf("no Unity instance found for project: %s", project), notes: notes}
 	}
 
 	// --project가 없으면 cwd가 그 Unity 프로젝트 안인지 먼저 본다.
@@ -212,28 +293,43 @@ func normalizeProjectPath(path string) string {
 	return normalized
 }
 
+// readFile은 인스턴스 파일 읽기다. 시험에서 바꿔 일시적인 열기 실패를 흉내 낸다.
+var readFile = os.ReadFile
+
+const (
+	// instanceReadAttempts는 인스턴스 파일 하나를 읽는 최대 횟수다.
+	instanceReadAttempts = 4
+	// instanceReadRetryDelay는 인스턴스 파일을 다시 읽기 전에 기다리는 시간이다.
+	instanceReadRetryDelay = 25 * time.Millisecond
+	// discoverAttempts는 인스턴스를 못 찾았을 때 목록을 다시 훑는 최대 횟수다 (첫 번 포함).
+	discoverAttempts = 3
+	// discoverRetryDelay는 인스턴스를 못 찾았을 때 다시 볼 때까지 기다리는 시간이다.
+	discoverRetryDelay = 50 * time.Millisecond
+)
+
 // readInstanceFile은 heartbeat JSON을 읽는다.
-// 커넥터가 파일을 교체하는 순간에 깨진 JSON을 읽을 수 있어, 한 번 짧게 재시도한다.
+// 커넥터는 .tmp에 쓴 뒤 File.Replace로 바꾼다. Windows에서는 그 순간 파일을 열지 못하거나
+// (다른 프로세스가 사용 중) 반쯤 쓰인 내용을 읽을 수 있어, 둘 다 짧게 기다렸다가 다시 읽는다.
+// 마지막 시도의 오류를 돌려준다.
 func readInstanceFile(path string) (Instance, error) {
-	var inst Instance
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return inst, err
-	}
-	if err := json.Unmarshal(data, &inst); err == nil {
+	var lastErr error
+	for attempt := 0; attempt < instanceReadAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(instanceReadRetryDelay)
+		}
+		data, err := readFile(path)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		var inst Instance
+		if err := json.Unmarshal(data, &inst); err != nil {
+			lastErr = err
+			continue
+		}
 		return inst, nil
 	}
-
-	// 원자적 replace 중일 수 있으니 짧게 기다렸다가 다시 읽는다.
-	time.Sleep(25 * time.Millisecond)
-	data, err = os.ReadFile(path)
-	if err != nil {
-		return inst, err
-	}
-	if err := json.Unmarshal(data, &inst); err != nil {
-		return inst, err
-	}
-	return inst, nil
+	return Instance{}, lastErr
 }
 
 // Health는 GET /health로 리스너가 살아 있고 명령을 받을 수 있는지 확인한다.
