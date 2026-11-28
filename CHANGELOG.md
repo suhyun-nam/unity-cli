@@ -12,6 +12,10 @@ fork(`suhyun-nam/unity-cli`)의 릴리스 기록이다. 원본은 [youngwoocho02
 
 기반 upstream: `v0.4.1 + 07c62fd`
 
+## [0.4.3-fork.1] - 2026-11-29
+
+기반 upstream: `v0.4.1 + 07c62fd`
+
 ### Added
 - fork 릴리스 기록 `CHANGELOG.md`를 둔다.
 - CI가 Windows에서도 빌드·시험하고, Windows 대상 `go vet`을 돈다.
@@ -35,5 +39,6 @@ fork(`suhyun-nam/unity-cli`)의 릴리스 기록이다. 원본은 [youngwoocho02
 ### Changed
 - 저장소 주소를 fork로 바꾼다: Go 모듈 경로, `unity-cli update`가 조회하는 릴리스, 설치 스크립트, help와 README의 설치 안내, Unity Connector 패키지의 git URL. 패키지 이름(`com.youngwoocho02.unity-cli-connector`)은 그대로라 기존 Unity 프로젝트는 `Packages/manifest.json`의 URL만 fork로 바꾸면 된다. README 맨 위에 fork 안내를 더했다. ([#1](https://github.com/suhyun-nam/unity-cli/pull/1))
 
-[Unreleased]: https://github.com/suhyun-nam/unity-cli/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/suhyun-nam/unity-cli/compare/v0.4.3-fork.1...HEAD
+[0.4.3-fork.1]: https://github.com/suhyun-nam/unity-cli/releases/tag/v0.4.3-fork.1
 [0.4.2]: https://github.com/suhyun-nam/unity-cli/releases/tag/v0.4.2
